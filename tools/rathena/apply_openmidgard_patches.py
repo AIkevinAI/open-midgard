@@ -18,6 +18,7 @@ import argparse
 import shutil
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 BASE_COMMIT = "b8a07a165e807fe9e250c31696ea586ed776c706"
@@ -40,14 +41,47 @@ def patch_dir() -> Path:
     return Path(__file__).resolve().parent / "patches"
 
 
+@lru_cache(maxsize=None)
+def git_root(root: Path) -> Path | None:
+    """Return the enclosing git repository root, if there is one."""
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    try:
+        return Path(result.stdout.strip()).resolve()
+    except OSError:
+        return None
+
+
 def run_git_apply(root: Path, patch: Path, *, check: bool, reverse: bool) -> subprocess.CompletedProcess[str]:
-    command = ["git", "apply", "--whitespace=nowarn"]
+    command = ["git", "apply", "--whitespace=nowarn", "--verbose"]
     if check:
         command.append("--check")
     if reverse:
         command.append("--reverse")
+    # git apply resolves paths in a patch relative to the repository root, not
+    # the current directory. When the rAthena tree is nested inside another git
+    # repo, add the missing prefix so the patches reach the intended files.
+    repo = git_root(root)
+    if repo is not None and repo != root:
+        try:
+            prefix = root.relative_to(repo).as_posix()
+        except ValueError:
+            prefix = None
+        if prefix:
+            command.append(f"--directory={prefix}/")
     command.append(str(patch))
-    return subprocess.run(command, cwd=root, capture_output=True, text=True)
+    result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+    # git apply can print "Skipped patch" and still exit 0, which would make
+    # this script claim success without changing anything. Treat that as an error.
+    if "Skipped patch" in (result.stdout + result.stderr):
+        return subprocess.CompletedProcess(command, 1, result.stdout, result.stderr)
+    return result
 
 
 def classify(root: Path, patch: Path) -> tuple[str, str]:
